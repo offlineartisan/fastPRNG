@@ -16,6 +16,10 @@
 #include <chrono>
 #include <type_traits>
 #include <cfloat>
+#include <cstddef>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace fastPRNG {
 #define UNI_32BIT_INV 2.3283064365386962890625e-10
@@ -469,6 +473,79 @@ private:
 
 using fastRand32 = fastRandom32Class;
 using fastRand64 = fastRandom64Class;
+
+// fastXS64x4
+//
+// 4-lane 64-bit xoshiro256+ generator (AVX2-accelerated when __AVX2__ is enabled,
+// portable 4-lane scalar fallback otherwise). Each lane matches an independent
+// fastXS64 instance seeded from consecutive splitMix64 outputs.
+///////////////////////////////////////////////////////////////////////////////
+class fastXS64x4
+{
+public:
+    fastXS64x4(const uint64_t seedVal = uint64_t(FPRNG_SEED_INIT64)) { seed(seedVal); }
+
+    void seed(const uint64_t seedVal = uint64_t(FPRNG_SEED_INIT64)) {
+        uint64_t z = seedVal;
+        for (int lane = 0; lane < 4; ++lane) {
+            z = splitMix64(z); s0[lane] = z;
+            z = splitMix64(z); s1[lane] = z;
+            z = splitMix64(z); s2[lane] = z;
+            z = splitMix64(z); s3[lane] = z;
+        }
+    }
+
+    inline void fill_xoshiro256p(uint64_t *dst, size_t count) {
+        size_t i = 0;
+#if defined(__AVX2__)
+        __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s0));
+        __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s1));
+        __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s2));
+        __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s3));
+        for (; i + 4 <= count; i += 4) {
+            const __m256i res = _mm256_add_epi64(v0, v3);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), res);
+            const __m256i t = _mm256_slli_epi64(v1, 17);
+            v2 = _mm256_xor_si256(v2, v0);
+            v3 = _mm256_xor_si256(v3, v1);
+            v1 = _mm256_xor_si256(v1, v2);
+            v0 = _mm256_xor_si256(v0, v3);
+            v2 = _mm256_xor_si256(v2, t);
+            v3 = _mm256_or_si256(_mm256_slli_epi64(v3, 45), _mm256_srli_epi64(v3, 19));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s0), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s1), v1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s2), v2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s3), v3);
+#else
+        for (; i + 4 <= count; i += 4) {
+            for (int lane = 0; lane < 4; ++lane) {
+                dst[i + lane] = s0[lane] + s3[lane];
+                const uint64_t t = s1[lane] << 17;
+                s2[lane] ^= s0[lane];
+                s3[lane] ^= s1[lane];
+                s1[lane] ^= s2[lane];
+                s0[lane] ^= s3[lane];
+                s2[lane] ^= t;
+                s3[lane] = rotl<uint64_t>(s3[lane], 45);
+            }
+        }
+#endif
+        for (int lane = 0; i < count; ++i, ++lane) {
+            dst[i] = s0[lane] + s3[lane];
+            const uint64_t t = s1[lane] << 17;
+            s2[lane] ^= s0[lane];
+            s3[lane] ^= s1[lane];
+            s1[lane] ^= s2[lane];
+            s0[lane] ^= s3[lane];
+            s2[lane] ^= t;
+            s3[lane] = rotl<uint64_t>(s3[lane], 45);
+        }
+    }
+
+private:
+    alignas(32) uint64_t s0[4], s1[4], s2[4], s3[4];
+};
 
 } // end of namespace FstRnd
 
